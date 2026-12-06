@@ -1,11 +1,13 @@
 # Clase 5 · Pipeline del servicio de Pagos (un pipeline por servicio).
 #
-#   compilar-y-probar → imagen (GHCR) → smoke-test de la imagen publicada
-#                                                      └─ si algo falla → alerta (abre un issue)
+#   compilar-y-probar → imagen (GHCR) → smoke-test → desplegar
+#   Si falla algún job de esa cadena, alerta abre un issue.
 #
 # Corre en cada push a main que toque Pagos, sus pruebas o este archivo, y con el botón «Run workflow».
-# La imagen queda en ghcr.io/<su-usuario>/pagos-grpc con dos etiquetas: el commit (7 caracteres) y latest.
-# No necesita secretos propios: GitHub entrega GITHUB_TOKEN a cada ejecución, con los permisos que pide cada job.
+# GHCR recibe las etiquetas del commit (7 caracteres) y latest al publicar, y estable tras el despliegue.
+# GitHub proporciona GITHUB_TOKEN automáticamente. No hay que crear secretos manualmente.
+# Si el paquete GHCR ya existe, conceda acceso a este repositorio en «Manage Actions access» del paquete.
+# Habilite Issues en el repositorio para que el job alerta pueda abrir un issue.
 name: pagos
 
 on:
@@ -23,7 +25,7 @@ on:
         type: boolean
         default: false
       tasa_fallas:
-        description: "Tasa de fallas simuladas (0-100) para el smoke test"
+        description: "Proporción de fallas simuladas (0 a 1) en Blue-Green. Ejemplo 0.4"
         type: string
         default: "0"
 
@@ -69,14 +71,24 @@ jobs:
           echo "version=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
           echo "Imagen: ghcr.io/$DUENO/pagos-grpc:${GITHUB_SHA::7}"
 
-      # TODO 1 · Iniciar sesión en ghcr.io y publicar la imagen de PaymentService.gRPC.
-      #   - docker/login-action@v4 con registry ghcr.io, username ${{ github.actor }} y password ${{ secrets.GITHUB_TOKEN }}
-      #   - docker/build-push-action@v7 con context PaymentService.gRPC, push true y DOS etiquetas:
-      #       ${{ steps.nombre.outputs.imagen }}:${{ steps.nombre.outputs.version }}   y   ...:latest
-      - name: "TODO 1 pendiente"
-        run: |
-          echo "::error title=TODO 1 pendiente::Agregue el inicio de sesión en ghcr.io y la publicación de la imagen."
-          exit 1
+      - name: Iniciar sesión en GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # La etiqueta del commit identifica la imagen que probarán y desplegarán los siguientes jobs.
+      - name: Construir y publicar la imagen
+        uses: docker/build-push-action@v7
+        with:
+          context: PaymentService.gRPC
+          push: true
+          tags: |
+            ${{ steps.nombre.outputs.imagen }}:${{ steps.nombre.outputs.version }}
+            ${{ steps.nombre.outputs.imagen }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
   smoke-test:
     needs: imagen
@@ -92,14 +104,43 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # TODO 2 · Smoke test de la imagen PUBLICADA (no del código): ¿arranca y es la versión correcta?
-      #   - docker run -d con el puerto 5004, APP_VERSION=<versión> y Simulacion__SaludRota=${{ inputs.salud_rota || false }}
-      #   - esperar hasta 20 s a que http://localhost:5004/health responda 200 (curl -fsS en un ciclo)
-      #   - comprobar que /version devuelve la versión de esta ejecución; si no, mostrar docker logs y exit 1
-      - name: "TODO 2 pendiente"
+      # Prueba el contenedor publicado en GHCR. Active salud_rota en «Run workflow» para probar la alerta.
+      - name: Comprobar salud y versión de la imagen publicada
+        shell: bash
+        env:
+          IMAGEN: ${{ needs.imagen.outputs.imagen }}
+          VERSION: ${{ needs.imagen.outputs.version }}
+          SALUD_ROTA: ${{ inputs.salud_rota || false }}
         run: |
-          echo "::error title=TODO 2 pendiente::Agregue el smoke test de la imagen publicada."
-          exit 1
+          contenedor=$(docker run -d --pull=always -p 127.0.0.1:5004:5004 \
+            -e "APP_VERSION=$VERSION" -e "Simulacion__SaludRota=$SALUD_ROTA" \
+            "$IMAGEN:$VERSION")
+
+          # Conserva el código de salida y muestra los logs antes de limpiar si la prueba falla.
+          limpiar() {
+            estado=$?
+            if (( estado != 0 )); then
+              docker logs "$contenedor" || true
+            fi
+            docker rm -f "$contenedor" >/dev/null || true
+          }
+          trap limpiar EXIT
+
+          if ! timeout 20s bash -c '
+            until [[ $(curl -fsS --max-time 2 -o /dev/null -w "%{http_code}" http://localhost:5004/health 2>/dev/null) == 200 ]]; do
+              sleep 1
+            done
+          '; then
+            echo "::error::El endpoint /health no respondió HTTP 200 en 20 segundos."
+            exit 1
+          fi
+
+          if ! version_publicada=$(curl -fsS --max-time 5 http://localhost:5004/version | jq -er '.version') ||
+             [[ "$version_publicada" != "$VERSION" ]]; then
+            echo "::error::Se esperaba la versión $VERSION y /version devolvió ${version_publicada:-sin respuesta válida}."
+            exit 1
+          fi
+          echo "Imagen saludable con la versión $version_publicada."
 
   desplegar:
     needs: [imagen, smoke-test]
@@ -157,9 +198,15 @@ jobs:
     permissions:
       issues: write         # abrir un issue en este repositorio
     steps:
-      # TODO 3 · Alerta de despliegue: abrir un issue con el enlace a la ejecución que falló.
-      #   - gh issue create --repo ${{ github.repository }} con título «ALERTA: falló el pipeline de Pagos (<versión>)»
-      #     y en el cuerpo el enlace ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      #   - gh necesita la variable GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - name: "TODO 3 pendiente"
-        run: echo "::warning title=TODO 3 pendiente::Algo falló y nadie fue avisado. Agregue la alerta."
+      # Usa el SHA si el job imagen falló o se omitió antes de publicar su salida.
+      - name: Abrir un issue con el enlace a la ejecución fallida
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.imagen.outputs.version }}
+        run: |
+          version="${VERSION:-${GITHUB_SHA:0:7}}"
+          ejecucion="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "ALERTA: falló el pipeline de Pagos ($version)" \
+            --body "Revise los logs de la [ejecución fallida]($ejecucion)."
