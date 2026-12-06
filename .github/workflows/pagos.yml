@@ -22,6 +22,10 @@ on:
         description: "Simular una versión que no arranca sana (para ver la alerta)"
         type: boolean
         default: false
+      tasa_fallas:
+        description: "Tasa de fallas simuladas (0-100) para el smoke test"
+        type: string
+        default: "0"
 
 permissions:
   contents: read            # por defecto, cada job solo puede leer el código
@@ -97,8 +101,57 @@ jobs:
           echo "::error title=TODO 2 pendiente::Agregue el smoke test de la imagen publicada."
           exit 1
 
+  desplegar:
+    needs: [imagen, smoke-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGEN: ${{ needs.imagen.outputs.imagen }}
+      VERSION: ${{ needs.imagen.outputs.version }}
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v5
+
+      - name: Iniciar sesión en GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Levantar la versión estable
+        shell: pwsh
+        run: |
+          $estable = "${env:IMAGEN}:estable"
+          $salida = docker pull $estable 2>&1
+          $codigo = $LASTEXITCODE
+          $salida | ForEach-Object { Write-Host $_ }
+          if ($codigo -ne 0) {
+            if (($salida -join "`n") -match 'manifest unknown|manifest.*not found') {
+              Write-Host "Primer despliegue: todavía no existe la etiqueta estable."
+              exit 0
+            }
+            exit $codigo
+          }
+          ./Despliegue/Desplegar-BlueGreen.ps1 -Imagen $estable -Version estable
+
+      - name: Desplegar la versión nueva con Blue-Green
+        shell: pwsh
+        env:
+          TASA_FALLAS: ${{ inputs.tasa_fallas || '0' }}
+        run: |
+          ./Despliegue/Desplegar-BlueGreen.ps1 -Imagen "${env:IMAGEN}:${env:VERSION}" -Version $env:VERSION -TasaFallas $env:TASA_FALLAS
+
+      - name: Promover la versión a estable
+        if: success()
+        run: |
+          docker tag "${IMAGEN}:${VERSION}" "${IMAGEN}:estable"
+          docker push "${IMAGEN}:estable"
+
   alerta:
-    needs: [compilar-y-probar, imagen, smoke-test]
+    needs: [compilar-y-probar, imagen, smoke-test, desplegar]
     if: failure()           # solo corre si alguno de los jobs anteriores falló
     runs-on: ubuntu-latest
     permissions:
