@@ -170,7 +170,9 @@ jobs:
           $codigo = $LASTEXITCODE
           $salida | ForEach-Object { Write-Host $_ }
           if ($codigo -ne 0) {
-            if (($salida -join "`n") -match 'manifest unknown|manifest.*not found') {
+            # Docker también puede informar una etiqueta ausente como "<imagen>:estable: not found".
+            $referenciaAusente = [regex]::Escape($estable) + ':\s*not found\s*$'
+            if (($salida -join "`n") -match "manifest unknown|manifest.*not found|$referenciaAusente") {
               Write-Host "Primer despliegue: todavía no existe la etiqueta estable."
               exit 0
             }
